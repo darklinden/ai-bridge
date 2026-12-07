@@ -4,7 +4,7 @@ How the system is shaped: what the parts are, where the seams are, and which way
 
 ## 1. System shape
 
-A **single binary** (`ai-bridge`, no `lib.rs`). Three local entries sit in front of exactly one configured upstream; requests are translated on the way out and responses on the way back. The upstream's wire format is declared by the profile, never inferred from a URL (ADR-0002).
+A **single binary** (`ai-bridge`, no `lib.rs`). Three local entries sit in front of exactly one configured upstream; requests are translated on the way out and responses on the way back. The upstream's wire format is declared by the profile, never inferred from a URL (ADR-0002). A fourth route, `GET /v1/models`, is not an entry: it serves the profile's model metadata locally and never reaches the upstream (ADR-0017).
 
 ```
 local entry ──────────────► upstream
@@ -15,6 +15,8 @@ local entry ──────────────► upstream
        │
        └─ same format as upstream? ──no conversion───► upstream
           (handle_passthrough)
+
+GET /v1/models ──► local metadata only (no upstream)
 ```
 
 ## 2. Entry and routing layer
@@ -22,6 +24,7 @@ local entry ──────────────► upstream
 `server.rs` owns routing and per-entry plumbing; `main.rs` owns startup and profile selection.
 
 - **Three conversion handlers** — `handle_messages`, `handle_chat_completions_local`, `handle_responses_local`. Each dispatches on `UpstreamType` to the entry × upstream pipeline for its entry.
+- **One metadata handler** — `handle_models` answers `GET /v1/models` from the profile alone: the forced model plus `max_input_tokens` when `context_window` is declared. It shares inbound auth and the OpenAI error envelope, and touches neither conversion nor the upstream (FR-26, ADR-0017).
 - **One pass-through handler** — `handle_passthrough` serves the case where the entry's format already equals the upstream's, so no conversion runs in either direction and the response is re-emitted byte for byte (FR-4). It is a distinct path, not a degenerate conversion: `passthrough_log` exists only to observe this stream. The shared request plumbing still applies, so the forwarded body carries the overridden `model` and the stamped effort — *unconverted*, not untouched.
 - **Per-request plumbing, shared by all entries** — inbound auth against the profile's `auth_key`, unconditional override of `model` to the profile's value, media preprocessing, the session id when the profile declares a `session_header` (ADR-0015), `[extra_body]` injection at the outbound seam, and error responses shaped to the *local entry* (`Error::into_entry_response`, ADR-0010).
 - **Configuration** — `config.rs` discovers profiles and parses TOML into runtime types, including `.settings.toml` bookkeeping; `forward.rs` owns those runtime config types, the outbound HTTP calls, and the reasoning policy; `error.rs` owns error taxonomy and status mapping.

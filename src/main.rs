@@ -203,6 +203,10 @@ async fn run_server(profile: &str) -> Result<(), Error> {
         state.config.url
     );
     println!("  → model     = {}", state.config.model);
+    match state.config.context_window {
+        Some(n) => println!("  → context   = {n} tokens"),
+        None => println!("  → context   = (not declared)"),
+    }
     println!(
         "  → headers   = {} override(s)",
         state.config.override_headers.len()

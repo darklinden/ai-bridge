@@ -11,7 +11,7 @@
 _Avoid_: 上游, backend, provider, zen
 
 **Local entry**:
-本地暴露给客户端（CLI、SDK）的三个 HTTP 入口：`/v1/messages`（Anthropic Messages）、`/v1/chat/completions`（OpenAI Chat）、`/v1/responses`（OpenAI Responses）。三者共享同一个 Upstream。
+本地暴露给客户端（CLI、SDK）的三个 HTTP 入口：`/v1/messages`（Anthropic Messages）、`/v1/chat/completions`（OpenAI Chat）、`/v1/responses`（OpenAI Responses）。三者共享同一个 Upstream。`GET /v1/models` 是本地元数据路由，不是 Entry：不访问 Upstream，只报告 profile 选中的模型及其 `max_input_tokens`（ADR-0017）。
 _Avoid_: 本地接口, endpoint, route
 
 **Pass-through**:

@@ -62,6 +62,11 @@ pub(crate) struct Config {
     pub(crate) url: String,
     pub(crate) api_key: String,
     pub(crate) model: String,
+    /// The model's context window, in tokens, as the profile declared it
+    /// (`context_window`). Client-facing metadata only: no forwarding path
+    /// reads it, and it never reaches the upstream (ADR-0016). Clients read it
+    /// from `GET /v1/models` as `max_input_tokens` (ADR-0017).
+    pub(crate) context_window: Option<u64>,
     pub(crate) listen_addr: String,
     pub(crate) listen_port: u16,
     pub(crate) auth_key: Option<String>,
@@ -1152,6 +1157,7 @@ mod tests {
             url: "https://up.example/v1/chat/completions".into(),
             api_key: "k".into(),
             model: "m".into(),
+            context_window: None,
             listen_addr: "127.0.0.1".into(),
             listen_port: 18650,
             auth_key: None,

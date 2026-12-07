@@ -10,7 +10,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, HeaderValue, Response, StatusCode},
     response::IntoResponse,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -349,6 +349,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/messages", post(handle_messages))
         .route("/v1/chat/completions", post(handle_chat_completions_local))
         .route("/v1/responses", post(handle_responses_local))
+        .route("/v1/models", get(handle_models))
         .layer(CorsLayer::permissive())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -383,6 +384,36 @@ fn authenticate(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Error
         }
     }
     Ok(())
+}
+
+/// Serve the local model metadata entry (`GET /v1/models`).
+///
+/// The profile is the only place a model enters the system (ADR-0013), so the
+/// list holds exactly the model the profile selected — a client-supplied
+/// `model` is never echoed back. `max_input_tokens` is the context window the
+/// profile declared (`context_window`), exposed under Anthropic's field name
+/// (ADR-0017); it is omitted entirely when the profile declares none, so a
+/// client falls back to its own value instead of trusting a fabricated one.
+/// No upstream request is made: metadata stays available while the upstream is
+/// down. This is a discovery document, not a replacement for a vendor catalog,
+/// so release metadata the proxy does not know (`created`, `created_at`,
+/// `display_name`) is deliberately absent.
+async fn handle_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    if let Err(e) = authenticate(&headers, state.config.auth_key.as_deref()) {
+        // A GET has no local entry format to mirror; use the OpenAI envelope
+        // the `/models` path belongs to.
+        return e.into_entry_response(LocalEntry::OaiChat);
+    }
+    let mut model = json!({
+        "id": &state.config.model,
+        "object": "model",
+        "type": "model",
+        "owned_by": "ai-bridge",
+    });
+    if let Some(window) = state.config.context_window {
+        model["max_input_tokens"] = json!(window);
+    }
+    Json(json!({ "object": "list", "data": [model] })).into_response()
 }
 
 /// Shared reqlog setup: emit the system prompt (deduped) and the `[REQ #id]`
@@ -2312,6 +2343,7 @@ mod tests {
             url: "https://up.example/v1/chat/completions".into(),
             api_key: "k".into(),
             model: "m".into(),
+            context_window: None,
             listen_addr: "127.0.0.1".into(),
             listen_port: 18650,
             auth_key: None,
@@ -2353,5 +2385,96 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("length limit exceeded"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Model metadata (GET /v1/models)
+    // -----------------------------------------------------------------------
+
+    /// The metadata entry reflects the profile, never a request field.
+    fn models_test_config(context_window: Option<u64>) -> crate::forward::Config {
+        let mut config = body_limit_test_config();
+        config.model = "upstream-model".into();
+        config.context_window = context_window;
+        config
+    }
+
+    async fn get_models(config: crate::forward::Config) -> (StatusCode, Value) {
+        let app = build_router(Arc::new(AppState::new(config).unwrap()));
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_reports_the_forced_model_and_declared_window() {
+        let (status, body) = get_models(models_test_config(Some(1_000_000))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["object"], "list");
+        let data = body["data"].as_array().expect("data must be an array");
+        assert_eq!(data.len(), 1, "{body}");
+        assert_eq!(data[0]["id"], "upstream-model");
+        assert_eq!(data[0]["object"], "model");
+        assert_eq!(data[0]["type"], "model");
+        assert_eq!(data[0]["owned_by"], "ai-bridge");
+        assert_eq!(data[0]["max_input_tokens"], 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_omits_an_undeclared_window() {
+        let (status, body) = get_models(models_test_config(None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["data"].as_array().map(Vec::len),
+            Some(1),
+            "the list must still carry the forced model: {body}"
+        );
+        assert!(
+            body["data"][0].get("max_input_tokens").is_none(),
+            "an undeclared window must be omitted, not null: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_requires_the_configured_inbound_token() {
+        let mut config = models_test_config(Some(262_144));
+        config.auth_key = Some("secret".into());
+        let app = build_router(Arc::new(AppState::new(config).unwrap()));
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(unauthorized.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["error"]["type"], "authentication_error");
+        let authorized = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/models")
+                    .header("x-api-key", "secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), StatusCode::OK);
     }
 }

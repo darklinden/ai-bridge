@@ -73,6 +73,11 @@ const DEFAULT_TEMPLATE: &str = r#"# ai-bridge config profile — this file is au
 # Default: deepseek-v4-flash
 #model = "deepseek-v4-flash"
 
+# The model's context window, in tokens. Client-facing metadata: the proxy
+# never uses it for forwarding and never sends it upstream. Clients read it
+# from GET /v1/models (field: max_input_tokens); absent means "not declared".
+#context_window = 262144
+
 # Listen address. Default: 127.0.0.1 (loopback only; use 0.0.0.0 for LAN access)
 #listen_addr = "127.0.0.1"
 
@@ -343,6 +348,13 @@ struct RawProfile {
     api_key: String,
     #[serde(default)]
     model: Option<String>,
+    /// The model's context window, in tokens. Client-facing metadata: the
+    /// proxy never uses it for forwarding and never sends it upstream
+    /// (ADR-0016). It lives in the profile because the profile is the only
+    /// place a model enters the system (ADR-0013); clients read it from
+    /// `GET /v1/models` as `max_input_tokens` (ADR-0017).
+    #[serde(default)]
+    context_window: Option<u64>,
     #[serde(default)]
     listen_addr: Option<String>,
     #[serde(default)]
@@ -399,6 +411,15 @@ struct RawVision {
 fn build_config(raw: RawProfile) -> Result<Config, Error> {
     let upstream_type = UpstreamType::parse(&raw.upstream_type)?;
 
+    // Zero is not a window: reject it at the same seam every other invalid
+    // value is rejected, so a client never reads a meaningless number.
+    if raw.context_window == Some(0) {
+        return Err(Error::Config(
+            "context_window must be greater than 0".into(),
+        ));
+    }
+    let context_window = raw.context_window;
+
     let override_headers = header_overrides_from_pairs("[headers]", raw.headers);
     let session_header = parse_session_header(raw.session_header.as_deref())?;
     let extra_body = build_extra_body(upstream_type, raw.extra_body)?;
@@ -420,6 +441,7 @@ fn build_config(raw: RawProfile) -> Result<Config, Error> {
         url: raw.url,
         api_key: raw.api_key,
         model: raw.model.unwrap_or_else(|| DEFAULT_MODEL.into()),
+        context_window,
         listen_addr: raw
             .listen_addr
             .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.into()),
@@ -815,10 +837,46 @@ api_key = "sk-test"
         assert!(cfg.session_header.is_none());
         assert!(cfg.extra_body.is_none());
         assert!(cfg.vision.is_none());
+        assert_eq!(cfg.context_window, None);
         assert!(cfg.reasoning_policy.thinking_enabled);
         assert_eq!(
             cfg.reasoning_policy.effort,
             ReasoningEffortOverride::Set("max".into())
+        );
+    }
+
+    #[test]
+    fn context_window_is_profile_metadata() {
+        let dir = tempdir().unwrap();
+        write_profile(
+            dir.path(),
+            "p",
+            &format!("{MINIMAL_TOML}\ncontext_window = 262144\n"),
+        );
+        assert_eq!(
+            load_minimal(dir.path()).config.context_window,
+            Some(262_144)
+        );
+
+        // Zero is not a window: the profile is rejected with the file named.
+        write_profile(
+            dir.path(),
+            "p",
+            &format!("{MINIMAL_TOML}\ncontext_window = 0\n"),
+        );
+        let err = match load_profile(dir.path(), "p") {
+            Ok(_) => panic!("context_window = 0 must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string()
+                .contains("context_window must be greater than 0"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains(profile_path(dir.path(), "p").to_str().unwrap()),
+            "the error must name the profile file: {err}"
         );
     }
 
@@ -829,6 +887,7 @@ upstream_type = " Anthropic-Messages "
 url = "https://a.example/v1/messages"
 api_key = "ak"
 model = "m1"
+context_window = 1048576
 listen_addr = "0.0.0.0"
 listen_port = 8080
 auth_key = "tok"
@@ -860,6 +919,7 @@ X-V = "1"
 
         assert_eq!(cfg.upstream_type, UpstreamType::AnthropicMessages);
         assert_eq!(cfg.model, "m1");
+        assert_eq!(cfg.context_window, Some(1_048_576));
         assert_eq!(cfg.listen_addr, "0.0.0.0");
         assert_eq!(cfg.listen_port, 8080);
         assert_eq!(cfg.auth_key.as_deref(), Some("tok"));

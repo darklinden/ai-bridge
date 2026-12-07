@@ -7,6 +7,7 @@ Every request/response pair is also written out as a single-line log, which make
 What you get:
 
 - **Three local endpoints, one upstream** — `/v1/messages`, `/v1/chat/completions` and `/v1/responses`, all forwarding to one upstream chosen by the profile.
+- **Model metadata** — `GET /v1/models` reports the profile's model and, when declared, its context window, so local launchers can size themselves without reading the profile file.
 - **Conversion in both directions**, streaming included, with cross-format paths (e.g. Chat entry → Responses upstream) bridged through Anthropic.
 - **TOML profiles** — keep several upstreams side by side and switch by name; nothing is configured through the environment.
 - **Optional image description** — a text-only upstream can be shown images described by a separately configured vision model.
@@ -78,6 +79,7 @@ api_key = "sk-your-upstream-key"   # Bearer for OpenAI-style upstreams; x-api-ke
 
 # ---- optional ----
 model             = "deepseek-v4-flash"  # forced onto every request; default deepseek-v4-flash
+context_window    = 262144               # client-facing metadata; the proxy never uses it
 listen_addr       = "127.0.0.1"          # default 127.0.0.1 (loopback only; use 0.0.0.0 to expose)
 listen_port       = 18650                # default 18650
 auth_key          = "local-token"        # inbound auth for local clients; absent = auth disabled
@@ -108,6 +110,7 @@ max_tokens = 1024              # 0 omits the field entirely
 Key semantics:
 
 - `model` — every request body has its `model` replaced by this value; a client-supplied model never reaches the upstream.
+- `context_window` — the selected model's context window, in tokens. It is client-facing metadata: the proxy never uses it for forwarding and never sends it upstream, so it cannot change a request. It lives in the profile because the profile is the only place a model enters the system (ADR-0013, ADR-0016); clients read it from `GET /v1/models` as `max_input_tokens` (ADR-0017). Absent means "not declared" and `0` is rejected at startup.
 - `[reasoning] effort` — the single source of truth for the outgoing effort value; only stamped when the client actually asked for reasoning. No per-model mapping exists.
 - `[extra_body]` — vendor-specific JSON fields merged (recursively) into every outgoing request body for the main upstream; the configured value wins on conflict, and new keys are appended in a fixed key order so the same profile always serialises identically. It applies to all three entries and to pass-through (which is *unconverted*, not *unmodified*), but never to `[vision]` calls. Keys the proxy owns are rejected at startup rather than silently ignored: `model`, `stream`, `messages`, `input`, plus `thinking` (anthropic-messages), `reasoning_effort` (oai-chat), `reasoning.effort` (oai-responses) and `stream_options.include_usage` (oai-chat). TOML date/time values are rejected because they have no exact JSON form. (ADR-0014)
 - `[vision]` — enabled only when `url`, `api_key`, and `model` are all present and non-blank; otherwise vision logs which keys are missing and disables itself. The endpoint's format is inferred from its path today; making it an explicit declaration is a pending change (see the deviations list linked above).
@@ -123,8 +126,17 @@ Configuration decisions and their rationale are recorded in [`docs/adr/`](docs/a
 | `POST /v1/messages` | Anthropic Messages |
 | `POST /v1/chat/completions` | OpenAI Chat Completions |
 | `POST /v1/responses` | OpenAI Responses |
+| `GET /v1/models` | Model metadata (not an entry: no upstream call) |
 
-Each accepts the corresponding SDK/CLI request shape (streaming supported), and returns the same shape you would have gotten from the upstream — errors included.
+The three POST entries each accept the corresponding SDK/CLI request shape (streaming supported), and return the same shape you would have gotten from the upstream — errors included.
+
+`GET /v1/models` is the one route that is answered locally. It always lists exactly the profile's model — the client's `model` is not echoed — and adds `max_input_tokens` when the profile declares `context_window`. That field name is Anthropic's; OpenAI's own list has no context field. An undeclared window is omitted, never guessed, and release metadata the proxy does not know (`created`, `created_at`, `display_name`) is not fabricated. When `auth_key` is set, the route requires the same inbound token as the POST entries.
+
+```bash
+curl -s http://127.0.0.1:18650/v1/models
+# {"object":"list","data":[{"id":"deepseek-v4-flash","object":"model","type":"model",
+#   "owned_by":"ai-bridge","max_input_tokens":262144}]}
+```
 
 ### Example
 
