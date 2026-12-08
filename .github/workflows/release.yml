@@ -23,7 +23,7 @@ jobs:
         # 之前 test 只跑 ubuntu，这条路径从未被执行过
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
@@ -55,7 +55,7 @@ jobs:
             artifact: ai-bridge-macos-x86_64
             bin: ai-bridge
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -67,7 +67,7 @@ jobs:
         run: |
           mkdir -p release
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release/${{ matrix.artifact }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.artifact }}
           path: release/${{ matrix.artifact }}
@@ -77,8 +77,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           pattern: ai-bridge-*
