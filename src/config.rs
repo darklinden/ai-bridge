@@ -64,8 +64,15 @@ const DEFAULT_TEMPLATE: &str = r#"# ai-bridge config profile — this file is au
 #url = "https://api.example.com/v1/chat/completions"
 
 # Upstream API key (OpenAI-family upstreams use Authorization: Bearer;
-# Anthropic upstreams use x-api-key)
+# Anthropic upstreams use x-api-key). Set exactly one of api_key or
+# api_key_command. api_key_command is an argv array run once at startup with
+# no shell and stdin closed; its stdout (trailing newline trimmed) is the key.
+# Examples: Bitwarden CLI (needs its own unlocked session in the environment)
+# and macOS Keychain (key name is the item's account, service is ai-bridge;
+# items saved without trusted applications prompt once for the startup read).
 #api_key = "sk-your-upstream-key"
+#api_key_command = ["bw", "get", "password", "ai-bridge-deepseek"]
+#api_key_command = ["security", "find-generic-password", "-a", "deepseek", "-s", "ai-bridge", "-w"]
 
 # ===================== Optional =====================
 
@@ -120,11 +127,14 @@ const DEFAULT_TEMPLATE: &str = r#"# ai-bridge config profile — this file is au
 #providerOptions = { gateway = { only = ["deepseek"], has = ["vision", "implicit-caching"] } }
 
 # Vision model (optional): describes images as text before forwarding to a
-# text-only upstream (ADR-0004). Enabled only when url + api_key + model are
-# all set; missing any one disables it with a warning.
+# text-only upstream (ADR-0004). Enabled only when url + api_key (or
+# api_key_command) + model are all set; missing any one disables it with a
+# warning. api_key_command accepts the same kinds of commands as above.
 #[vision]
 #url = "https://vl.example.com/v1/chat/completions"
 #api_key = "sk-your-vision-key"
+#api_key_command = ["bw", "get", "password", "ai-bridge-vision"]
+#api_key_command = ["security", "find-generic-password", "-a", "ai-bridge-vision", "-s", "ai-bridge", "-w"]
 #model = "vl-model"
 #prompt_mode = "auto"   # auto | general | ui | compact; unknown values fall back to auto
 #prompt = ""            # fully overrides the prompt_mode template when non-blank
@@ -345,7 +355,10 @@ pub(crate) fn resolve_bare_profile(base_dir: &Path) -> String {
 struct RawProfile {
     upstream_type: String,
     url: String,
-    api_key: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_command: Option<Vec<String>>,
     #[serde(default)]
     model: Option<String>,
     /// The model's context window, in tokens. Client-facing metadata: the
@@ -397,6 +410,8 @@ struct RawVision {
     #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
+    api_key_command: Option<Vec<String>>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     prompt_mode: Option<String>,
@@ -434,12 +449,17 @@ fn build_config(raw: RawProfile) -> Result<Config, Error> {
     let effort = raw.reasoning.as_ref().and_then(|r| r.effort.clone());
     let reasoning_policy = UpstreamReasoningPolicy::parse(thinking.as_deref(), effort.as_deref());
 
-    let vision = raw.vision.and_then(build_vision_config);
+    let api_key = api_key_from_source(raw.api_key, raw.api_key_command, "api_key")?
+        .ok_or_else(|| missing_api_key_error("api_key"))?;
+    let vision = match raw.vision {
+        Some(vision) => build_vision_config(vision)?,
+        None => None,
+    };
 
     Ok(Config {
         upstream_type,
         url: raw.url,
-        api_key: raw.api_key,
+        api_key,
         model: raw.model.unwrap_or_else(|| DEFAULT_MODEL.into()),
         context_window,
         listen_addr: raw
@@ -462,6 +482,75 @@ fn build_config(raw: RawProfile) -> Result<Config, Error> {
 /// after trimming.
 fn non_blank(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn missing_api_key_error(name: &str) -> Error {
+    Error::Config(format!(
+        "missing field `{name}`: set {name} or {name}_command"
+    ))
+}
+
+fn api_key_from_source(
+    literal: Option<String>,
+    command: Option<Vec<String>>,
+    name: &str,
+) -> Result<Option<String>, Error> {
+    match (literal, command) {
+        (Some(_), Some(_)) => Err(Error::Config(format!(
+            "{name} and {name}_command are both set; set exactly one of them"
+        ))),
+        (Some(key), None) => Ok(Some(key)),
+        (None, Some(argv)) => run_api_key_command(&argv, name).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn validate_api_key_command(argv: &[String], name: &str) -> Result<(), Error> {
+    match argv.first() {
+        Some(program) if !program.trim().is_empty() => Ok(()),
+        Some(_) => Err(Error::Config(format!(
+            "{name}_command has a blank program in its first element"
+        ))),
+        None => Err(Error::Config(format!(
+            "{name}_command must be a non-empty array of arguments"
+        ))),
+    }
+}
+
+fn run_api_key_command(argv: &[String], name: &str) -> Result<String, Error> {
+    validate_api_key_command(argv, name)?;
+    let program = &argv[0];
+    let output = std::process::Command::new(program)
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| Error::Config(format!("Could not run {name}_command ({program}): {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        let detail = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(Error::Config(format!(
+            "{name}_command ({program}) failed with {}{detail}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Config(format!("{name}_command ({program}) wrote non-UTF-8 stdout")))?;
+    let key = stdout.trim_end_matches(['\r', '\n']);
+    if key.trim().is_empty() {
+        return Err(Error::Config(format!(
+            "{name}_command ({program}) wrote no API key to stdout"
+        )));
+    }
+    if key.contains('\n') || key.contains('\r') {
+        return Err(Error::Config(format!(
+            "{name}_command ({program}) wrote more than one line to stdout"
+        )));
+    }
+    Ok(key.to_string())
 }
 
 /// Parse the optional `session_header` key into a header name.
@@ -722,14 +811,17 @@ fn reserved_key_error(key: &str, reason: &str) -> Error {
     Error::Config(format!("Invalid [extra_body] key \"{key}\": {reason}"))
 }
 
-/// Vision is strictly additive: it needs `url` + `api_key` + `model`, all
-/// non-blank. Anything less logs which keys are missing and disables vision
-/// entirely (never falls back to the upstream). Blank strings count as absent
-/// so leftover `url = ""` lines cannot half-enable the feature.
-fn build_vision_config(raw: RawVision) -> Option<VisionConfig> {
+/// Vision is strictly additive: it needs `url`, `model`, and one of `api_key`
+/// or `api_key_command`, all non-blank. Anything less logs which keys are
+/// missing and disables vision entirely (never falls back to the upstream).
+/// Blank strings count as absent so leftover `url = ""` lines cannot
+/// half-enable the feature.
+fn build_vision_config(raw: RawVision) -> Result<Option<VisionConfig>, Error> {
+    let literal = non_blank(raw.api_key.as_deref());
+    let has_api_key = literal.is_some() || raw.api_key_command.is_some();
     let missing: Vec<&str> = [
         ("url", non_blank(raw.url.as_deref()).is_none()),
-        ("api_key", non_blank(raw.api_key.as_deref()).is_none()),
+        ("api_key", !has_api_key),
         ("model", non_blank(raw.model.as_deref()).is_none()),
     ]
     .iter()
@@ -737,16 +829,31 @@ fn build_vision_config(raw: RawVision) -> Option<VisionConfig> {
     .map(|(key, _)| *key)
     .collect();
 
-    let (Some(url), Some(api_key), Some(model)) = (
-        non_blank(raw.url.as_deref()),
-        non_blank(raw.api_key.as_deref()),
-        non_blank(raw.model.as_deref()),
-    ) else {
+    if !missing.is_empty() {
         tracing::warn!(
             "[vision] Incomplete [vision] table (missing or blank: {missing:?}); \
              vision description disabled"
         );
-        return None;
+        return Ok(None);
+    }
+    if literal.is_some() && raw.api_key_command.is_some() {
+        return Err(Error::Config(
+            "[vision].api_key and [vision].api_key_command are both set; \
+             set exactly one of them"
+                .into(),
+        ));
+    }
+    if let Some(argv) = raw.api_key_command.as_deref() {
+        validate_api_key_command(argv, "[vision].api_key")?;
+    }
+    let url = non_blank(raw.url.as_deref()).unwrap();
+    let model = non_blank(raw.model.as_deref()).unwrap();
+    let api_key = match literal {
+        Some(api_key) => api_key.to_string(),
+        None => run_api_key_command(
+            raw.api_key_command.as_deref().unwrap_or_default(),
+            "[vision].api_key",
+        )?,
     };
 
     let override_headers = header_overrides_from_pairs("[vision.headers]", raw.headers);
@@ -770,16 +877,16 @@ fn build_vision_config(raw: RawVision) -> Option<VisionConfig> {
     // "0 = omit" semantics for EXPLAIN_MAX_TOKENS.
     let max_tokens = raw.max_tokens.filter(|n| *n != 0);
 
-    Some(VisionConfig {
+    Ok(Some(VisionConfig {
         url: url.to_string(),
-        api_key: api_key.to_string(),
+        api_key,
         model: model.to_string(),
         upstream_type: vision_upstream_type_from_url(url),
         override_headers,
         prompt_mode,
         custom_prompt,
         max_tokens,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -810,6 +917,34 @@ api_key = "sk-test"
 
     fn load_minimal(dir: &Path) -> LoadedProfile {
         load_profile(dir, "p").expect("minimal profile loads")
+    }
+
+    fn shell_command(script: &str) -> Vec<String> {
+        if cfg!(windows) {
+            vec!["cmd".into(), "/C".into(), script.into()]
+        } else {
+            vec!["sh".into(), "-c".into(), script.into()]
+        }
+    }
+
+    fn toml_argv(argv: &[String]) -> String {
+        let args: Vec<String> = argv.iter().map(|arg| format!("{arg:?}")).collect();
+        format!("[{}]", args.join(", "))
+    }
+
+    fn printing_command(text: &str) -> Vec<String> {
+        if cfg!(windows) {
+            shell_command(&format!("echo {text}"))
+        } else {
+            shell_command(&format!("printf '%s\\n' {text}"))
+        }
+    }
+
+    fn command_profile(script: &str) -> String {
+        format!(
+            "upstream_type = \"oai-chat\"\nurl = \"https://x\"\napi_key_command = {}\n",
+            toml_argv(&shell_command(script))
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -997,9 +1132,131 @@ X-V = "1"
             "upstream_type = \"oai-chat\"\nurl = \"https://x\"\n",
         );
         assert!(
-            err.contains("missing field") && err.contains("api_key"),
+            err.contains("missing field")
+                && err.contains("api_key")
+                && err.contains("api_key_command"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn api_key_command_supplies_the_key() {
+        let dir = tempdir().unwrap();
+        let content = format!(
+            "upstream_type = \"oai-chat\"\nurl = \"https://x\"\napi_key_command = {}\n",
+            toml_argv(&printing_command("sk-from-command"))
+        );
+        write_profile(dir.path(), "p", &content);
+        assert_eq!(load_minimal(dir.path()).config.api_key, "sk-from-command");
+    }
+
+    #[test]
+    fn api_key_and_api_key_command_are_mutually_exclusive() {
+        let dir = tempdir().unwrap();
+        let content = format!(
+            "{MINIMAL_TOML}\napi_key_command = {}\n",
+            toml_argv(&printing_command("sk-from-command"))
+        );
+        let err = load_err(dir.path(), "bad", &content);
+        assert!(err.contains("api_key"), "err: {err}");
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("both set"), "err: {err}");
+    }
+
+    #[test]
+    fn api_key_command_argument_shape_is_validated() {
+        for (argv, needle) in [("[]", "non-empty array"), ("[\"   \"]", "blank program")] {
+            let dir = tempdir().unwrap();
+            let err = load_err(
+                dir.path(),
+                "bad",
+                &format!(
+                    "upstream_type = \"oai-chat\"\nurl = \"https://x\"\napi_key_command = {argv}\n"
+                ),
+            );
+            assert!(err.contains("api_key_command"), "err: {err}");
+            assert!(err.contains(needle), "err: {err}");
+        }
+    }
+
+    #[test]
+    fn api_key_command_failure_is_a_startup_error_without_stdout() {
+        let dir = tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "echo sk-command-leak & exit /B 7"
+        } else {
+            "printf sk-command-leak; exit 7"
+        };
+        let err = load_err(dir.path(), "bad", &command_profile(script));
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("failed"), "err: {err}");
+        assert!(!err.contains("sk-command-leak"), "err: {err}");
+    }
+
+    #[test]
+    fn api_key_command_spawn_failure_is_a_startup_error() {
+        let dir = tempdir().unwrap();
+        let err = load_err(
+            dir.path(),
+            "bad",
+            "upstream_type = \"oai-chat\"\nurl = \"https://x\"\n\
+             api_key_command = [\"ai-bridge-no-such-command\"]\n",
+        );
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("ai-bridge-no-such-command"), "err: {err}");
+    }
+
+    #[test]
+    fn api_key_command_rejects_empty_stdout() {
+        let dir = tempdir().unwrap();
+        let script = if cfg!(windows) { "rem" } else { ":" };
+        let err = load_err(dir.path(), "bad", &command_profile(script));
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("no API key"), "err: {err}");
+    }
+
+    #[test]
+    fn api_key_command_rejects_multiline_stdout() {
+        let dir = tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "echo sk-one & echo sk-two"
+        } else {
+            "printf 'sk-one\\nsk-two\\n'"
+        };
+        let err = load_err(dir.path(), "bad", &command_profile(script));
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("more than one line"), "err: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_command_rejects_non_utf8_stdout() {
+        let dir = tempdir().unwrap();
+        let err = load_err(dir.path(), "bad", &command_profile("printf '\\377'"));
+        assert!(err.contains("api_key_command"), "err: {err}");
+        assert!(err.contains("non-UTF-8"), "err: {err}");
+    }
+
+    #[test]
+    fn api_key_command_runs_once_per_load_and_not_for_list() {
+        let dir = tempdir().unwrap();
+        let counter = dir.path().join("count.txt");
+        std::env::set_var("AI_BRIDGE_TEST_COUNTER", &counter);
+        let script = if cfg!(windows) {
+            "echo x >> %AI_BRIDGE_TEST_COUNTER% & echo sk-once".to_string()
+        } else {
+            "printf 'sk-once\\n'; echo x >> \"$AI_BRIDGE_TEST_COUNTER\"".to_string()
+        };
+        let content = format!(
+            "upstream_type = \"oai-chat\"\nurl = \"https://x\"\napi_key_command = {}\n",
+            toml_argv(&shell_command(&script))
+        );
+        write_profile(dir.path(), "p", &content);
+        assert_eq!(load_minimal(dir.path()).config.api_key, "sk-once");
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+        let _ = list_profiles(dir.path());
+        assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+        std::env::remove_var("AI_BRIDGE_TEST_COUNTER");
     }
 
     #[test]
@@ -1121,7 +1378,9 @@ X-V = "1"
     #[test]
     fn vision_requires_all_three_non_blank_keys() {
         assert!(
-            build_vision_config(raw_vision(Some("https://v/x"), Some("k"), Some("m"))).is_some()
+            build_vision_config(raw_vision(Some("https://v/x"), Some("k"), Some("m")))
+                .unwrap()
+                .is_some()
         );
         // Missing any one key disables the whole feature…
         for (u, k, m) in [
@@ -1130,7 +1389,7 @@ X-V = "1"
             (Some("https://v/x"), Some("k"), None),
         ] {
             assert!(
-                build_vision_config(raw_vision(u, k, m)).is_none(),
+                build_vision_config(raw_vision(u, k, m)).unwrap().is_none(),
                 "u={u:?} k={k:?} m={m:?}"
             );
         }
@@ -1141,10 +1400,53 @@ X-V = "1"
             (Some("https://v/x"), Some(""), Some("m")),
         ] {
             assert!(
-                build_vision_config(raw_vision(u, k, m)).is_none(),
+                build_vision_config(raw_vision(u, k, m)).unwrap().is_none(),
                 "u={u:?} k={k:?} m={m:?}"
             );
         }
+    }
+
+    #[test]
+    fn vision_api_key_command_supplies_the_key() {
+        let dir = tempdir().unwrap();
+        let content = format!(
+            "{MINIMAL_TOML}\n[vision]\nurl = \"https://v/x\"\napi_key_command = {}\nmodel = \"m\"\n",
+            toml_argv(&printing_command("sk-vision-from-command"))
+        );
+        write_profile(dir.path(), "p", &content);
+        assert_eq!(
+            load_minimal(dir.path()).config.vision.unwrap().api_key,
+            "sk-vision-from-command"
+        );
+    }
+
+    #[test]
+    fn vision_api_key_and_api_key_command_are_mutually_exclusive() {
+        let dir = tempdir().unwrap();
+        let content = format!(
+            "{MINIMAL_TOML}\n[vision]\nurl = \"https://v/x\"\napi_key = \"k\"\n\
+             api_key_command = {}\nmodel = \"m\"\n",
+            toml_argv(&printing_command("sk-vision"))
+        );
+        let err = load_err(dir.path(), "bad", &content);
+        assert!(err.contains("[vision].api_key"), "err: {err}");
+        assert!(err.contains("both set"), "err: {err}");
+    }
+
+    #[test]
+    fn vision_api_key_command_is_not_run_when_the_table_is_incomplete() {
+        let dir = tempdir().unwrap();
+        let content = format!(
+            "{MINIMAL_TOML}\n[vision]\napi_key_command = [\"ai-bridge-no-such-command\"]\n\
+             model = \"m\"\n"
+        );
+        write_profile(dir.path(), "p", &content);
+        assert!(load_minimal(dir.path()).config.vision.is_none());
+
+        let invalid_arg =
+            format!("{MINIMAL_TOML}\n[vision]\napi_key_command = []\nmodel = \"m\"\n");
+        write_profile(dir.path(), "p", &invalid_arg);
+        assert!(load_minimal(dir.path()).config.vision.is_none());
     }
 
     #[test]
@@ -1152,27 +1454,39 @@ X-V = "1"
         let bogus: RawVision =
             toml::from_str("url=\"u\"\napi_key=\"k\"\nmodel=\"m\"\nprompt_mode=\"bogus\"\n")
                 .unwrap();
-        assert_eq!(build_vision_config(bogus).unwrap().prompt_mode, "auto");
+        assert_eq!(
+            build_vision_config(bogus).unwrap().unwrap().prompt_mode,
+            "auto"
+        );
 
         let padded: RawVision =
             toml::from_str("url=\"u\"\napi_key=\"k\"\nmodel=\"m\"\nprompt_mode=\" UI \"\n")
                 .unwrap();
-        assert_eq!(build_vision_config(padded).unwrap().prompt_mode, "ui");
+        assert_eq!(
+            build_vision_config(padded).unwrap().unwrap().prompt_mode,
+            "ui"
+        );
 
         let blank: RawVision =
             toml::from_str("url=\"u\"\napi_key=\"k\"\nmodel=\"m\"\nprompt=\"   \"\n").unwrap();
-        assert_eq!(build_vision_config(blank).unwrap().custom_prompt, None);
+        assert_eq!(
+            build_vision_config(blank).unwrap().unwrap().custom_prompt,
+            None
+        );
     }
 
     #[test]
     fn vision_max_tokens_zero_omits_field() {
         let zero: RawVision =
             toml::from_str("url=\"u\"\napi_key=\"k\"\nmodel=\"m\"\nmax_tokens=0\n").unwrap();
-        assert_eq!(build_vision_config(zero).unwrap().max_tokens, None);
+        assert_eq!(build_vision_config(zero).unwrap().unwrap().max_tokens, None);
 
         let some: RawVision =
             toml::from_str("url=\"u\"\napi_key=\"k\"\nmodel=\"m\"\nmax_tokens=512\n").unwrap();
-        assert_eq!(build_vision_config(some).unwrap().max_tokens, Some(512));
+        assert_eq!(
+            build_vision_config(some).unwrap().unwrap().max_tokens,
+            Some(512)
+        );
 
         // Negative values are rejected by serde itself.
         let negative =

@@ -75,7 +75,9 @@ Every successful launch records the served profile in `~/.ai-bridge/.settings.to
 # ---- required ----
 upstream_type = "oai-chat"     # anthropic-messages | oai-chat | oai-responses (trimmed+lowercased)
 url     = "https://api.example.com/v1/chat/completions"
-api_key = "sk-your-upstream-key"   # Bearer for OpenAI-style upstreams; x-api-key for Anthropic
+api_key = "sk-your-upstream-key"   # exactly one of api_key / api_key_command; Bearer for OpenAI-style, x-api-key for Anthropic
+# api_key_command = ["bw", "get", "password", "ai-bridge-deepseek"]  # alternative to api_key: argv run once at startup
+# api_key_command = ["security", "find-generic-password", "-a", "deepseek", "-s", "ai-bridge", "-w"]  # macOS Keychain alternative
 
 # ---- optional ----
 model             = "deepseek-v4-flash"  # forced onto every request; default deepseek-v4-flash
@@ -97,9 +99,11 @@ effort   = "max"               # default max; off/drop/none/disable/disabled rem
 [extra_body]                   # extra JSON fields merged into every outgoing request body
 providerOptions = { gateway = { only = ["deepseek"] } }  # e.g. pin a gateway's provider list
 
-[vision]                       # optional vision model for image description (all three keys required)
+[vision]                       # optional vision model for image description (all three keys required; api_key may be api_key_command)
 url      = "https://vl.example.com/v1/chat/completions"  # format inferred: /responses, /messages, else chat
 api_key  = "sk-your-vision-key"
+# api_key_command = ["bw", "get", "password", "ai-bridge-vision"]  # alternative to api_key
+# api_key_command = ["security", "find-generic-password", "-a", "ai-bridge-vision", "-s", "ai-bridge", "-w"]  # macOS Keychain
 model    = "vl-model"
 prompt_mode = "auto"           # auto | general | ui | compact; unknown falls back to auto
 prompt   = ""                  # non-blank overrides prompt_mode
@@ -110,12 +114,49 @@ max_tokens = 1024              # 0 omits the field entirely
 Key semantics:
 
 - `model` — every request body has its `model` replaced by this value; a client-supplied model never reaches the upstream.
+- `api_key_command` — replaces a literal `api_key` (exactly one of the two must be set; same as `[vision].api_key_command`). It is a non-empty argv array, run directly with no shell once while the profile loads (before the listener binds; `--list` never runs it and no request re-runs it), inheriting the environment and working directory with stdin closed. Its stdout, after trailing newlines are trimmed, must be one non-blank UTF-8 line and becomes the key in memory. A missing program, non-zero exit, or empty / multiline / non-UTF-8 output fails startup; the error names the command (and the exit status on a non-zero exit) but never includes stdout. Never put a literal token in the configured argv — it is visible to `ps` and stored in the profile. See [Fetching the key with a startup command](#fetching-the-key-with-a-startup-command) for Bitwarden `bw` and macOS Keychain recipes. (ADR-0018)
 - `context_window` — the selected model's context window, in tokens. It is client-facing metadata: the proxy never uses it for forwarding and never sends it upstream, so it cannot change a request. It lives in the profile because the profile is the only place a model enters the system (ADR-0013, ADR-0016); clients read it from `GET /v1/models` as `max_input_tokens` (ADR-0017). Absent means "not declared" and `0` is rejected at startup.
 - `[reasoning] effort` — the single source of truth for the outgoing effort value; only stamped when the client actually asked for reasoning. No per-model mapping exists.
 - `[extra_body]` — vendor-specific JSON fields merged (recursively) into every outgoing request body for the main upstream; the configured value wins on conflict, and new keys are appended in a fixed key order so the same profile always serialises identically. It applies to all three entries and to pass-through (which is *unconverted*, not *unmodified*), but never to `[vision]` calls. Keys the proxy owns are rejected at startup rather than silently ignored: `model`, `stream`, `messages`, `input`, plus `thinking` (anthropic-messages), `reasoning_effort` (oai-chat), `reasoning.effort` (oai-responses) and `stream_options.include_usage` (oai-chat). TOML date/time values are rejected because they have no exact JSON form. (ADR-0014)
-- `[vision]` — enabled only when `url`, `api_key`, and `model` are all present and non-blank; otherwise vision logs which keys are missing and disables itself. The endpoint's format is inferred from its path today; making it an explicit declaration is a pending change (see the deviations list linked above).
+- `[vision]` — enabled only when `url`, `api_key` or `api_key_command`, and `model` are all present and non-blank; otherwise vision logs which keys are missing and disables itself. The endpoint's format is inferred from its path today; making it an explicit declaration is a pending change (see the deviations list linked above).
 - `session_header` — names the header some upstreams use to identify one conversation across its requests (OpenCode Go requires `x-opencode-session` and answers `400` without it). Off by default, so no other upstream receives a vendor header. When set, every main-upstream request carries it: a usable client-supplied value is forwarded as sent, otherwise an id is derived from the conversation's opening (system prompt + first user message) and stays stable as the conversation grows — no state is kept. The name is validated at startup (a blank name, an unusable name, or one the proxy controls itself such as `authorization`, `host` or `content-length` fails the launch). `[headers]` with the same name still overrides it, `[vision]` calls never carry it, and the request log is unchanged. (ADR-0015)
-- Configuration comes only from the profile file, and no configuration *value* is read from the environment; `RUST_LOG` (a `tracing` filter, default `info`) is the one exception. The directory holding `~/.ai-bridge` is not configuration either: it is the platform home directory — `HOME` on POSIX, `USERPROFILE` on Windows, where `HOME` is deliberately ignored (ADR-0005).
+- Configuration comes only from the profile file, and no configuration *value* is read from the environment; `RUST_LOG` (a `tracing` filter, default `info`) is the one exception. `api_key_command` inherits the process environment like any child process (for example `BW_SESSION` when the command is `bw`), but no ai-bridge setting is read from it. The directory holding `~/.ai-bridge` is not configuration either: it is the platform home directory — `HOME` on POSIX, `USERPROFILE` on Windows, where `HOME` is deliberately ignored (ADR-0005).
+
+### Fetching the key with a startup command
+
+`api_key_command` is provider-neutral: ai-bridge runs the argv array directly, once at startup, with no shell and stdin closed, and takes the single non-blank line printed on stdout as the key. The program must be installed and on the `PATH` inherited by ai-bridge, and it must be able to produce the secret without a terminal prompt. Two examples follow.
+
+**Bitwarden CLI (`bw`).** The CLI is separate from the Bitwarden desktop app and needs its own logged-in, unlocked CLI session; the desktop app's SSH agent only signs SSH challenges and cannot return an API key. For a self-hosted vault, point the CLI at the server first (`bw config server https://vault.example.com`). Store the API key as the password of a vault item, then unlock in the shell that launches ai-bridge so the child inherits `BW_SESSION`:
+
+```bash
+export BW_SESSION="$(bw unlock --raw)"
+./target/release/ai-bridge deepseek
+unset BW_SESSION
+```
+
+```toml
+api_key_command = ["bw", "get", "password", "ai-bridge-deepseek"]
+```
+
+How `bw unlock` authenticates depends on the installed CLI, account settings, platform, and server. `--raw` prints only the session key; keep it in the environment, never in the profile. Do not put `bw unlock` itself in `api_key_command`: the child has stdin closed and cannot answer a master-password prompt. For Bitwarden Secrets Manager, `bws secret get <id>` prints JSON, so use a wrapper that emits only the value, for example through `jq -r .value`.
+
+**macOS Keychain (`security`).** A generic-password item in the login keychain can be read with Apple's `security` tool. The two helper scripts in this repository store one item per `<key name>`: the key name becomes the item's account and the service is always `ai-bridge`. Save reads the API key from the clipboard (`pbpaste`) and writes it with `-T ""`, so the item trusts no application: every read must be confirmed by you. Check prints only the character count after access is allowed:
+
+```bash
+# copy the API key to the clipboard first
+./save-api-key.sh deepseek
+./check-api-key.sh deepseek
+```
+
+```toml
+api_key_command = ["security", "find-generic-password", "-a", "deepseek", "-s", "ai-bridge", "-w"]
+```
+
+`security -w` prints only the password; ai-bridge trims its trailing newline. When ai-bridge loads the profile, the command runs once and macOS asks you to confirm access for `security`; choose Allow (not Always Allow, which would add `security` to the item's trusted applications). Because ai-bridge keeps the resolved key in memory and reads it only at startup, there is one confirmation per process start; a failed or denied read makes `security` exit non-zero and ai-bridge fail startup with a configuration error. The login keychain also has to be unlocked. The secret is protected at rest by macOS Keychain rather than Bitwarden, and each read is gated by your confirmation.
+
+`save-api-key.sh` keeps the value out of shell history and terminal echo, but passing it to `security -w <value>` still exposes it briefly in that process's argv. Updating an existing item passes `-T ""` as well, so once macOS authorizes the access-control change the item again trusts no application. The equivalent manual write is `security add-generic-password -U -a deepseek -s ai-bridge -T "" -w`, which prompts twice for the value. Use another key name (for example `ai-bridge-vision`) for `[vision].api_key_command`.
+
+Either recipe is just an external program: ai-bridge does not know which provider produced stdout and keeps only the resolved key in process memory.
 
 Configuration decisions and their rationale are recorded in [`docs/adr/`](docs/adr/).
 
@@ -223,7 +264,7 @@ Each request/response pair is printed to stdout as single-line records, independ
 
 By default (with `vision_supplement` absent or `false`) images are passed through to the upstream untouched, so the upstream's own vision handles them. When `vision_supplement = true` and the upstream model is confirmed text-only, image blocks are preprocessed before forwarding:
 
-- If a vision model is configured (the `[vision]` table with `url` + `api_key` + `model`), all images in the request are described in a single non-streaming vision call and the image blocks are replaced with the resulting text. Descriptions come from a built-in prompt template selected by `prompt_mode` (`auto` self-routes UI screenshots to a UI-reconstruction structure and other images to a general structure), or from a custom `prompt`; `max_tokens` caps the description length. Each image is labeled by its document position (`[Image N]`), which stays correct when only a subset of images is uncached. Results are cached in-process keyed by image fingerprint with a TTL; a vision failure degrades to `[Unsupported Image]` and never blocks the request.
+- If a vision model is configured (the `[vision]` table with `url` + (`api_key` or `api_key_command`) + `model`), all images in the request are described in a single non-streaming vision call and the image blocks are replaced with the resulting text. Descriptions come from a built-in prompt template selected by `prompt_mode` (`auto` self-routes UI screenshots to a UI-reconstruction structure and other images to a general structure), or from a custom `prompt`; `max_tokens` caps the description length. Each image is labeled by its document position (`[Image N]`), which stays correct when only a subset of images is uncached. Results are cached in-process keyed by image fingerprint with a TTL; a vision failure degrades to `[Unsupported Image]` and never blocks the request.
 - Otherwise images are stripped and replaced with an `[Unsupported Image]` placeholder.
 
 The request log notes handled images, e.g. `[media: 2 image(s) → [Unsupported Image]]`.
