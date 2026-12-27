@@ -126,19 +126,23 @@ Key semantics:
 
 `api_key_command` is provider-neutral: ai-bridge runs the argv array directly, once at startup, with no shell and stdin closed, and takes the single non-blank line printed on stdout as the key. The program must be installed and on the `PATH` inherited by ai-bridge, and it must be able to produce the secret without a terminal prompt. Two examples follow.
 
-**Bitwarden CLI (`bw`).** The CLI is separate from the Bitwarden desktop app and needs its own logged-in, unlocked CLI session; the desktop app's SSH agent only signs SSH challenges and cannot return an API key. For a self-hosted vault, point the CLI at the server first (`bw config server https://vault.example.com`). Store the API key as the password of a vault item, then unlock in the shell that launches ai-bridge so the child inherits `BW_SESSION`:
+**Bitwarden CLI (`bw`).** The CLI is separate from the desktop app's SSH agent. Recent official versions can ask the running desktop app to unlock with Touch ID: `bw unlock` does so when run in a terminal without a supplied password, provided Bitwarden Desktop is running with biometric unlock enabled for the same account. Store the API key as the password of a login item, then unlock in the shell that launches ai-bridge so the child inherits `BW_SESSION`:
 
 ```bash
+export NODE_EXTRA_CA_CERTS="$HOME/.config/Bitwarden/certificate.crt"
+unset BW_QUIET
 export BW_SESSION="$(bw unlock --raw)"
 ./target/release/ai-bridge deepseek
 unset BW_SESSION
 ```
 
 ```toml
-api_key_command = ["bw", "get", "password", "ai-bridge-deepseek"]
+api_key_command = ["bw", "get", "password", "<uuid>"]
 ```
 
-How `bw unlock` authenticates depends on the installed CLI, account settings, platform, and server. `--raw` prints only the session key; keep it in the environment, never in the profile. Do not put `bw unlock` itself in `api_key_command`: the child has stdin closed and cannot answer a master-password prompt. For Bitwarden Secrets Manager, `bws secret get <id>` prints JSON, so use a wrapper that emits only the value, for example through `jq -r .value`.
+Do not set `BW_QUIET=true`: it suppresses the raw session key and other command output. `--raw` prints only the session key on stdout; keep it in the environment, never in the profile. That session is reused by later `bw get` calls without another Touch ID prompt. `bw get password` searches by name, username, notes and URI, so prefer the item's UUID when names might collide. If Touch ID is unavailable or cancelled, `bw unlock` can fall back to its master-password prompt. Do not put `bw unlock` itself in `api_key_command`: the child has stdin closed and cannot answer that prompt.
+
+For a private HTTPS server, `NODE_EXTRA_CA_CERTS` must name a PEM CA certificate trusted for that server. The Node-based `bw` CLI inherits it from the shell that launches ai-bridge. Node does not necessarily use roots trusted by macOS here; in particular, `--use-system-ca` did not make Homebrew `bw` trust a CA stored only in the login keychain. Pointing `NODE_EXTRA_CA_CERTS` at the server's leaf certificate is also insufficient when a separate root signs it. Omit the variable when Node already trusts the server's chain. Do not substitute `NODE_TLS_REJECT_UNAUTHORIZED=0`, which disables certificate verification.
 
 **macOS Keychain (`security`).** A generic-password item in the login keychain can be read with Apple's `security` tool. The two helper scripts in this repository store one item per `<key name>`: the key name becomes the item's account and the service is always `ai-bridge`. Save reads the API key from the clipboard (`pbpaste`) and writes it with `-T ""`, so the item trusts no application: every read must be confirmed by you. Check prints only the character count after access is allowed:
 
@@ -155,6 +159,18 @@ api_key_command = ["security", "find-generic-password", "-a", "deepseek", "-s", 
 `security -w` prints only the password; ai-bridge trims its trailing newline. When ai-bridge loads the profile, the command runs once and macOS asks you to confirm access for `security`; choose Allow (not Always Allow, which would add `security` to the item's trusted applications). Because ai-bridge keeps the resolved key in memory and reads it only at startup, there is one confirmation per process start; a failed or denied read makes `security` exit non-zero and ai-bridge fail startup with a configuration error. The login keychain also has to be unlocked. The secret is protected at rest by macOS Keychain rather than Bitwarden, and each read is gated by your confirmation.
 
 `save-api-key.sh` keeps the value out of shell history and terminal echo, but passing it to `security -w <value>` still exposes it briefly in that process's argv. Updating an existing item passes `-T ""` as well, so once macOS authorizes the access-control change the item again trusts no application. The equivalent manual write is `security add-generic-password -U -a deepseek -s ai-bridge -T "" -w`, which prompts twice for the value. Use another key name (for example `ai-bridge-vision`) for `[vision].api_key_command`.
+
+To move one existing Keychain key into Bitwarden, run:
+
+```bash
+./keychain-to-bw.sh deepseek
+```
+
+The script reads service `ai-bridge`, account `<name>` from the login Keychain, runs `bw unlock --raw` once, creates a Bitwarden login item with the same name and the key as its password, reads it back by its returned item UUID, and compares it before deleting the Keychain item. It never overwrites an existing name and never prints or logs the key or session token. Only the official `bw`, the running Bitwarden desktop app configured for Touch ID, and the existing `security` and `python3` tools are required; no wrapper is needed.
+
+For a private HTTPS server, set `NODE_EXTRA_CA_CERTS` to a PEM CA certificate, or install it at `~/.config/Bitwarden/certificate.crt`. `AI_BRIDGE_BW_CA_CERT` is a script-only override and is not inherited by ai-bridge; if you use it, also export `NODE_EXTRA_CA_CERTS` with the actual file path before launching ai-bridge. If no file is configured and `bw status` reports a TLS verification failure, the script uses `openssl` to fetch and inspect the server-sent chain, and verifies it through macOS using the login and System Keychains. Only when macOS already trusts that server does it look for issuer certificates in those keychains. It tests each public certificate individually with official `bw status`, selecting only one that makes the probe exit cleanly with no stderr, then atomically installs just that public certificate (never a private key or the whole keychain bundle) at `~/.config/Bitwarden/certificate.crt`. It checks `bw status` again before reading the API key; if that check fails, it removes the newly installed file from the default path. If the CA still cannot be established, migration stops at the `certificate` stage with the Keychain untouched. After the automatic export, export `NODE_EXTRA_CA_CERTS="$HOME/.config/Bitwarden/certificate.crt"` in the shell that launches ai-bridge so the child `bw get` process inherits the same trust.
+
+On failure the Keychain item is retained after keychain reading; on failure before that, it is untouched. The log in `tmp/keychain-to-bw.log` (override with `KEYCHAIN_TO_BW_LOG`) records the stage, exit code, and whether each side still holds a copy, including the Bitwarden item UUID on success. After a successful move, update the corresponding profile to use `bw get password` with that UUID as shown above.
 
 Either recipe is just an external program: ai-bridge does not know which provider produced stdout and keeps only the resolved key in process memory.
 
